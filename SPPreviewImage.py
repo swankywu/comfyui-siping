@@ -27,6 +27,8 @@ class SPPreviewImage(PreviewImage):
     基于官方 PreviewImage，增加 file_type（png / jpg / webp）与 quality 参数，
     预览区按所选格式显示缩略图，并将输入图像原样透传为 IMAGE 输出。
 
+    webp + 多张图片时，自动合并成单个 animated webp 预览，播放速度由 fps 控制。
+
     与纯预览不同：当 with_workflow 开启时，会把 prompt / extra_pnginfo 写入
     文件元数据（png 走 PngInfo，jpg/webp 走 EXIF），确保下载到的文件里带信息。
     """
@@ -50,6 +52,15 @@ class SPPreviewImage(PreviewImage):
                         "Style Name": "beitemian",
                     }, indent=2).replace("\\/", "/"),
                 }),
+                # fps 放在 optional 且排最后：
+                # 1) 老 workflow / API 请求里没有该字段时不会触发 required_input_missing
+                # 2) 排最后可避免新增 widget 导致老工作流 widgets_values 按位置错位
+                "fps": ("INT", {
+                    "default": 12,
+                    "min": 1,
+                    "max": 120,
+                    "tooltip": "仅对 animated webp 生效（多张图片 + webp 时合并为动画）",
+                }),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -64,7 +75,7 @@ class SPPreviewImage(PreviewImage):
 
     FUNCTION = "execute"
 
-    def execute(self, images=None, file_type="png", quality=100,
+    def execute(self, images=None, file_type="png", quality=100, fps=12,
                 with_workflow=True, meta_key="workflow",
                 metadata_extra=None, prompt=None, extra_pnginfo=None):
         if images is None:
@@ -100,6 +111,7 @@ class SPPreviewImage(PreviewImage):
             extra_pnginfo_new,
             file_type=file_type,
             quality=quality,
+            fps=fps,
         )
 
         results = saved["ui"]["images"]
@@ -115,17 +127,19 @@ class SPPreviewImage(PreviewImage):
                 logger.debug(f"buildMetadata failed, skip metadata: {e}")
 
         return {
-            "ui": {"images": results},
+            "ui": saved["ui"],
             "result": (images, metadata),
         }
 
     def save_images(self, images, prompt, extra_pnginfo,
-                    file_type="png", quality=100):
+                    file_type="png", quality=100, fps=12):
         """按指定格式保存图片（供预览区显示），并尽可能嵌入元数据。
 
         - png: PngInfo 写入 prompt / extra_pnginfo（与官方 PreviewImage 一致）
         - jpg / webp: piexif 把 prompt 写入 EXIF 271(Make)，
           extra_pnginfo 合并 JSON 写入 EXIF 270(ImageDescription)
+        - webp 且输入多张图片: 不逐张落盘，而是合并成单个 animated webp，
+          播放帧率由 fps 决定（预览区即动图效果）
         """
         file_type = (file_type or "png").lower()
         ext = _EXT_MAP.get(file_type, "png")
@@ -134,6 +148,24 @@ class SPPreviewImage(PreviewImage):
         full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
             filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[2]
         )
+
+        # 多图 + webp → animated webp（单文件、可循环播放）
+        if ext == "webp" and len(images) > 1:
+            file = f"{filename}_{counter:05}_.{ext}"
+            file_path = os.path.join(full_output_folder, file)
+            self._save_animated_webp(
+                images, file_path, prompt, extra_pnginfo, quality=quality, fps=fps
+            )
+            # "animated": (True,) 是前端识别动图的关键标志（与官方 Save Animated WEBP 一致），
+            # 缺失时前端会按静态图渲染，只显示第一帧
+            return {"ui": {
+                "images": [{
+                    "filename": file,
+                    "subfolder": subfolder,
+                    "type": self.type,
+                }],
+                "animated": (True,),
+            }}
 
         results = list()
         for batch_number, image in enumerate(images):
@@ -174,6 +206,49 @@ class SPPreviewImage(PreviewImage):
             counter += 1
 
         return {"ui": {"images": results}}
+
+    @staticmethod
+    def _save_animated_webp(images, file_path, prompt, extra_pnginfo, quality=100, fps=12):
+        """把多张 IMAGE 写成单个 animated webp。
+
+        - 帧间隔 = 1000 / fps 毫秒，loop=0 表示无限循环
+        - 任意一帧带 alpha 时整体统一 RGBA（透明不丢），否则统一 RGB
+          （Pillow 的 webp 动画要求所有帧模式一致）
+        - prompt / extra_pnginfo 仍以 EXIF 写入，只写一次
+        """
+        has_alpha = any(getattr(image, "shape", (0,))[-1] == 4 for image in images)
+
+        frames = []
+        for image in images:
+            i = 255. * image.cpu().numpy()
+            frame = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8))
+            frames.append(frame.convert("RGBA") if has_alpha else frame.convert("RGB"))
+
+        fps = max(1, int(fps))
+        duration = max(1, int(round(1000.0 / fps)))
+
+        save_kwargs = {
+            "format": "WEBP",
+            "save_all": True,
+            "append_images": frames[1:],
+            "duration": duration,
+            "loop": 0,
+            "quality": int(max(1, min(100, int(quality)))),
+        }
+
+        exif_bytes = SPPreviewImage._build_exif_bytes(prompt, extra_pnginfo)
+        if exif_bytes:
+            # WebP 的 EXIF chunk 只存 TIFF 数据，去掉 "Exif\0\0" 前缀（与 Pillow 单帧逻辑一致）
+            if exif_bytes.startswith(b"Exif\x00\x00"):
+                exif_bytes = exif_bytes[6:]
+            save_kwargs["exif"] = exif_bytes
+
+        try:
+            frames[0].save(file_path, **save_kwargs)
+            logger.info(f"Animated webp saved: {file_path} ({len(frames)} frames @ {fps}fps)")
+        except Exception as e:
+            logger.error(f"Animated webp save failed ({e}), fallback to first frame as static webp")
+            frames[0].save(file_path, format="WEBP", quality=save_kwargs["quality"])
 
     @staticmethod
     def _build_exif_bytes(prompt, extra_pnginfo):
