@@ -45,12 +45,7 @@ class SPPreviewImage(PreviewImage):
             },
             "optional": {
                 "metadata_extra": ("STRING", {
-                    "multiline": True,
-                    "default": json.dumps({
-                        "Prompt": "提示词描述",
-                        "Seed": "42",
-                        "Style Name": "beitemian",
-                    }, indent=2).replace("\\/", "/"),
+                    "default": "",
                 }),
                 # fps 放在 optional 且排最后：
                 # 1) 老 workflow / API 请求里没有该字段时不会触发 required_input_missing
