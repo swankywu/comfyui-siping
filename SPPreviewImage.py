@@ -6,6 +6,11 @@ from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 import piexif
+
+# piexif 只接受 TAGS 白名单内的标签，且官方前端 parseExifData 只读 type==2(ASCII)。
+# 这里预取 0th IFD 下所有 ASCII 标签，作为 extra_pnginfo 的可写标签池。
+_WRITABLE_TAGS = {t for t, v in piexif.TAGS["0th"].items() if v.get("type") == 2}
+
 import folder_paths
 from nodes import PreviewImage
 
@@ -247,21 +252,47 @@ class SPPreviewImage(PreviewImage):
 
     @staticmethod
     def _build_exif_bytes(prompt, extra_pnginfo):
-        """构造 EXIF 字节串；EXIF 单段有 ~64KB 限制，超限时逐级降级。"""
+        """构造 EXIF 字节串，格式对齐 ComfyUI 官方 webp 约定。
+
+        官方前端解析 webp EXIF 时（comfyui_frontend_package 的 getFromWebpFile）
+        对每个字符串值执行 ``key = value.slice(0, value.indexOf(':'))``，
+        因此**必须**写成 ``key:value`` 形式。裸 JSON 会让前端把 JSON 内部的
+        第一个冒号当成分隔符，解析不出 workflow / prompt —— 拖拽时只会新增
+        一个 LoadImage 节点，而不是打开工作流。
+
+        标签布局与官方 ``ImageSaveHelper._create_webp_metadata`` 保持一致：
+          - 0x0110 (Model)          -> ``prompt:{json}``
+          - 0x010F (Make) 起依次递减 -> ``{extra_pnginfo 的 key}:{json}``
+        """
         exif_dict = {"0th": {}}
         if prompt is not None:
-            exif_dict["0th"][piexif.ImageIFD.Make] = json.dumps(prompt, ensure_ascii=True)
+            exif_dict["0th"][0x0110] = "prompt:{}".format(json.dumps(prompt, ensure_ascii=True))
+
         if extra_pnginfo is not None:
-            exif_dict["0th"][piexif.ImageIFD.ImageDescription] = json.dumps(extra_pnginfo, ensure_ascii=True)
+            # 官方从 0x010F 起逐个递减。piexif 只接受白名单内的标签，
+            # 因此按可用标签池依次分配，超出部分跳过并告警。
+            tag = 0x010F
+            skipped = []
+            for key, value in extra_pnginfo.items():
+                while tag >= 0x0100 and (tag in exif_dict["0th"] or tag not in _WRITABLE_TAGS):
+                    tag -= 1
+                if tag < 0x0100:
+                    skipped.append(key)
+                    continue
+                exif_dict["0th"][tag] = "{}:{}".format(key, json.dumps(value, ensure_ascii=True))
+                tag -= 1
+            if skipped:
+                logger.warn(f"extra_pnginfo keys skipped (no free EXIF tag): {skipped}")
 
         try:
             return piexif.dump(exif_dict)
         except Exception as e:
-            logger.warn(f"EXIF dump failed (metadata too large?), falling back to prompt-only: {e}")
+            logger.warn(f"EXIF dump failed, falling back to prompt-only: {e}")
+            # 降级：只保留 prompt
             try:
                 exif_dict = {"0th": {}}
                 if prompt is not None:
-                    exif_dict["0th"][piexif.ImageIFD.Make] = json.dumps(prompt, ensure_ascii=True)
+                    exif_dict["0th"][0x0110] = "prompt:{}".format(json.dumps(prompt, ensure_ascii=True))
                 return piexif.dump(exif_dict)
             except Exception as e2:
                 logger.warn(f"EXIF dump failed even prompt-only, image will be saved without metadata: {e2}")

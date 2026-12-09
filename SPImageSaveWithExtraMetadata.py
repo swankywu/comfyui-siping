@@ -3,6 +3,11 @@ import os
 import random
 import json
 import piexif
+
+# piexif 只接受 TAGS 白名单内的标签，且官方前端 parseExifData 只读 type==2(ASCII)。
+# 这里预取 0th IFD 下所有 ASCII 标签，作为 extra_pnginfo 的可写标签池。
+_WRITABLE_TAGS = {t for t, v in piexif.TAGS["0th"].items() if v.get("type") == 2}
+
 import hashlib
 from datetime import datetime
 import torch
@@ -84,28 +89,45 @@ class SPImageLoadWithMetadata:
 
     def process_exif_data(self, exif_data):
         metadata = {}
-        # 检查 '0th' 键下的 271 值，提取 Prompt 信息
-        if '0th' in exif_data and 271 in exif_data['0th']:
-            prompt_data = exif_data['0th'][271].decode('utf-8')
-            # 移除可能的前缀 'Prompt:'
-            prompt_data = prompt_data.replace('Prompt:', '', 1)
-            # 假设 prompt_data 是一个字符串，尝试将其转换为 JSON 对象
-            try:
-                metadata['prompt'] = json.loads(prompt_data)
-            except json.JSONDecodeError:
-                metadata['prompt'] = prompt_data
+        zero = exif_data.get('0th') or {}
 
-        # 检查 '0th' 键下的 270 值，提取 Workflow 信息
-        if '0th' in exif_data and 270 in exif_data['0th']:
-            workflow_data = exif_data['0th'][270].decode('utf-8')
-            # 移除可能的前缀 'Workflow:'
-            workflow_data = workflow_data.replace('Workflow:', '', 1)
+        # 新格式（对齐官方）：每个 ASCII 值写成 "key:value"，
+        # prompt 在 0x0110，extra_pnginfo 的各个 key 从 0x010F 起递减。
+        # 旧格式（本次修复前）：271=prompt、270=extra_pnginfo，均为裸 JSON。
+        # 两种都兼容，按 "key:value" 前缀优先解析。
+        for tag, raw in zero.items():
+            if not isinstance(raw, (bytes, bytearray)):
+                continue
             try:
-                # 尝试将字节字符串转换为 JSON 对象
-                metadata['workflow'] = json.loads(workflow_data)
-            except json.JSONDecodeError:
-                # 如果转换失败，则将原始字符串存储在 metadata 中
-                metadata['workflow'] = workflow_data
+                text = raw.decode('utf-8')
+            except Exception:
+                continue
+
+            key, _, value = text.partition(':')
+            # 前缀必须是合法标识符风格，避免把裸 JSON 内部的冒号误判为分隔符
+            if key and key.replace('_', '').replace('-', '').isalnum() and not key.lstrip().startswith(('{', '[', '"')):
+                try:
+                    metadata[key] = json.loads(value)
+                except Exception:
+                    metadata[key] = value
+            else:
+                # 裸 JSON：按旧布局推断
+                if tag == 271:
+                    try:
+                        metadata['prompt'] = json.loads(text)
+                    except Exception:
+                        metadata['prompt'] = text
+                elif tag == 270:
+                    try:
+                        parsed = json.loads(text)
+                    except Exception:
+                        metadata['workflow'] = text
+                        continue
+                    # 旧版把整个 extra_pnginfo 合并写进 270
+                    if isinstance(parsed, dict) and 'workflow' in parsed:
+                        metadata['workflow'] = parsed['workflow']
+                    else:
+                        metadata['workflow'] = parsed
 
         metadata.update(exif_data)
         return metadata
@@ -274,22 +296,47 @@ class SPImageSaveWithExtraMetadata(SaveImage):
 
     @staticmethod
     def _build_exif_bytes(prompt, extra_pnginfo):
-        """构造 EXIF 字节串；EXIF 单段有 ~64KB 限制，超限时逐级降级。"""
+        """构造 EXIF 字节串，格式对齐 ComfyUI 官方 webp 约定。
+
+        官方前端解析 webp EXIF 时（comfyui_frontend_package 的 getFromWebpFile）
+        对每个字符串值执行 ``key = value.slice(0, value.indexOf(':'))``，
+        因此**必须**写成 ``key:value`` 形式。裸 JSON 会让前端把 JSON 内部的
+        第一个冒号当成分隔符，解析不出 workflow / prompt —— 拖拽时只会新增
+        一个 LoadImage 节点，而不是打开工作流。
+
+        标签布局与官方 ``ImageSaveHelper._create_webp_metadata`` 保持一致：
+          - 0x0110 (Model)          -> ``prompt:{json}``
+          - 0x010F (Make) 起依次递减 -> ``{extra_pnginfo 的 key}:{json}``
+        """
         exif_dict = {"0th": {}}
         if prompt is not None:
-            exif_dict["0th"][piexif.ImageIFD.Make] = json.dumps(prompt, ensure_ascii=True)
+            exif_dict["0th"][0x0110] = "prompt:{}".format(json.dumps(prompt, ensure_ascii=True))
+
         if extra_pnginfo is not None:
-            exif_dict["0th"][piexif.ImageIFD.ImageDescription] = json.dumps(extra_pnginfo, ensure_ascii=True)
+            # 官方从 0x010F 起逐个递减。piexif 只接受白名单内的标签，
+            # 因此按可用标签池依次分配，超出部分跳过并告警。
+            tag = 0x010F
+            skipped = []
+            for key, value in extra_pnginfo.items():
+                while tag >= 0x0100 and (tag in exif_dict["0th"] or tag not in _WRITABLE_TAGS):
+                    tag -= 1
+                if tag < 0x0100:
+                    skipped.append(key)
+                    continue
+                exif_dict["0th"][tag] = "{}:{}".format(key, json.dumps(value, ensure_ascii=True))
+                tag -= 1
+            if skipped:
+                logger.warn(f"extra_pnginfo keys skipped (no free EXIF tag): {skipped}")
 
         try:
             return piexif.dump(exif_dict)
         except Exception as e:
-            logger.warn(f"EXIF dump failed (metadata too large?), falling back to prompt-only: {e}")
-            # 降级 1：只保留 prompt
+            logger.warn(f"EXIF dump failed, falling back to prompt-only: {e}")
+            # 降级：只保留 prompt
             try:
                 exif_dict = {"0th": {}}
                 if prompt is not None:
-                    exif_dict["0th"][piexif.ImageIFD.Make] = json.dumps(prompt, ensure_ascii=True)
+                    exif_dict["0th"][0x0110] = "prompt:{}".format(json.dumps(prompt, ensure_ascii=True))
                 return piexif.dump(exif_dict)
             except Exception as e2:
                 logger.warn(f"EXIF dump failed even prompt-only, image will be saved without metadata: {e2}")
@@ -387,7 +434,17 @@ def buildMetadata(image_path):
                         continue
                     tag = str(resolve.get(k, k))
                     value = v.decode("utf-8", errors="replace") if isinstance(v, bytes) else str(v)
-                    # 尝试解析为 JSON（保存时写入的是 JSON 字符串）
+                    # 新格式为 "key:value"（对齐官方前端约定），需先剥掉 key 前缀再解析 JSON；
+                    # 旧格式为裸 JSON，直接解析即可。
+                    key, sep, rest = value.partition(":")
+                    if sep and key and key.replace('_', '').replace('-', '').isalnum() \
+                            and not key.lstrip().startswith(('{', '[', '"')):
+                        value = rest
+                        # 同时按真实 key 存一份，便于下游按名取用
+                        try:
+                            metadata[key] = json.loads(rest)
+                        except Exception:
+                            metadata[key] = rest
                     try:
                         metadata[tag] = json.loads(value)
                     except Exception:
