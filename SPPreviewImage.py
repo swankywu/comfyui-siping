@@ -44,22 +44,26 @@ class SPPreviewImage(PreviewImage):
             "required": {
                 "images": ("IMAGE",),
                 "file_type": (["png", "jpg", "webp"], {"default": "png"}),
+                # quality / fps 的显示由前端 web/FileTypeDependentWidgets.js 按 file_type 控制：
+                #   file_type 为 jpg / webp 时才显示 quality；为 webp 时才显示 fps。
+                # 隐藏的 widget 仍会照常提交值（前端序列化只跳过 options.serialize === false），
+                # 所以放在 required 不会因隐藏而缺参。
                 "quality": ("INT", {"default": 100, "min": 1, "max": 100, "tooltip": "仅对 jpg / webp 生效"}),
+                "fps": ("INT", {"default": 12, "min": 1, "max": 120,
+                                "tooltip": "仅对 webp 生效（多张图片 + webp 时合并为动画）"}),
                 "with_workflow": BOOLEAN,
-                "meta_key": ("STRING", {"default": "workflow"}),
             },
             "optional": {
-                "metadata_extra": ("STRING", {
+                # extra_meta_key 必须排在 optional 第一位：
+                # 隐藏依赖显示后 required 的顺序已固定，optional 的第一顺位留给它。
+                # 注意：不能默认 "workflow" —— ComfyUI 注入的 extra_pnginfo["workflow"]
+                # 是真实 UI 工作流，extra_meta_content 会按 extra_meta_key 合并进去，
+                # 用 "workflow" 会把真实工作流整个覆盖掉（拖拽时无法还原工作流）。
+                "extra_meta_key": ("STRING", {"default": "simple_prompt",
+                                        "tooltip": "extra_meta_content 写入 extra_pnginfo 时使用的键名；"
+                                                   "不要设为 workflow / prompt，以免覆盖真实工作流"}),
+                "extra_meta_content": ("STRING", {
                     "default": "",
-                }),
-                # fps 放在 optional 且排最后：
-                # 1) 老 workflow / API 请求里没有该字段时不会触发 required_input_missing
-                # 2) 排最后可避免新增 widget 导致老工作流 widgets_values 按位置错位
-                "fps": ("INT", {
-                    "default": 12,
-                    "min": 1,
-                    "max": 120,
-                    "tooltip": "仅对 animated webp 生效（多张图片 + webp 时合并为动画）",
                 }),
             },
             "hidden": {
@@ -76,8 +80,8 @@ class SPPreviewImage(PreviewImage):
     FUNCTION = "execute"
 
     def execute(self, images=None, file_type="png", quality=100, fps=12,
-                with_workflow=True, meta_key="workflow",
-                metadata_extra=None, prompt=None, extra_pnginfo=None):
+                with_workflow=True, extra_meta_key="simple_prompt",
+                extra_meta_content=None, prompt=None, extra_pnginfo=None):
         if images is None:
             logger.debug("Source: Empty on SPPreviewImage")
             return {
@@ -92,15 +96,15 @@ class SPPreviewImage(PreviewImage):
             extra_pnginfo_new = None
             prompt_new = None
 
-        if metadata_extra is not None and metadata_extra != 'undefined' and str(metadata_extra).strip() != '':
+        if extra_meta_content is not None and extra_meta_content != 'undefined' and str(extra_meta_content).strip() != '':
             try:
-                metadata_extra = {meta_key: json.loads(metadata_extra)}
+                extra_meta_content = {extra_meta_key: json.loads(extra_meta_content)}
             except Exception as e:
-                logger.error(f"Error parsing metadata_extra (it will send as string), error: {e}， metadata_extra: {metadata_extra}")
-                metadata_extra = {meta_key: str(metadata_extra)}
+                logger.error(f"Error parsing extra_meta_content (it will send as string), error: {e}， extra_meta_content: {extra_meta_content}")
+                extra_meta_content = {extra_meta_key: str(extra_meta_content)}
 
-            if isinstance(metadata_extra, dict):
-                for k, v in metadata_extra.items():
+            if isinstance(extra_meta_content, dict):
+                for k, v in extra_meta_content.items():
                     if extra_pnginfo_new is None:
                         extra_pnginfo_new = {}
                     extra_pnginfo_new[k] = v
@@ -136,8 +140,8 @@ class SPPreviewImage(PreviewImage):
         """按指定格式保存图片（供预览区显示），并尽可能嵌入元数据。
 
         - png: PngInfo 写入 prompt / extra_pnginfo（与官方 PreviewImage 一致）
-        - jpg / webp: piexif 把 prompt 写入 EXIF 271(Make)，
-          extra_pnginfo 合并 JSON 写入 EXIF 270(ImageDescription)
+        - jpg / webp: piexif 写入 EXIF，格式对齐官方约定（prompt -> 0x0110，
+          extra_pnginfo 各 key -> 0x010F 起递减，值形如 "key:{json}"）
         - webp 且输入多张图片: 不逐张落盘，而是合并成单个 animated webp，
           播放帧率由 fps 决定（预览区即动图效果）
         """

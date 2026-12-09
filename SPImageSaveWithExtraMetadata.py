@@ -162,16 +162,26 @@ class SPImageSaveWithExtraMetadata(SaveImage):
                 "image": ("IMAGE",),
                 "filename_prefix": ("STRING", {"default": "ComfyUI"}),
                 "file_type": (["png", "jpg", "webp"], {"default": "png"}),
+                # quality / fps 的显示由前端 web/FileTypeDependentWidgets.js 按 file_type 控制：
+                #   file_type 为 jpg / webp 时才显示 quality；为 webp 时才显示 fps。
+                # 隐藏的 widget 仍会照常提交值（前端序列化只跳过 options.serialize === false），
+                # 所以放在 required 不会因隐藏而缺参。
                 "quality": ("INT", {"default": 92, "min": 1, "max": 100, "tooltip": "仅对 jpg / webp 生效"}),
+                "fps": ("INT", {"default": 12, "min": 1, "max": 120,
+                                "tooltip": "仅对 webp 生效（多张图片 + webp 时合并为动画）"}),
                 "with_workflow": BOOLEAN,
-                "meta_key": ("STRING", {"default": "workflow"}),
-                           },
+            },
             "optional": {
-                "metadata_extra": ("STRING", {"multiline": True, "default": json.dumps({
-                  "Prompt": "提示词描述",
-                  "Seed": "42",
-                  "Style Name": "beitemian",
-                }, indent=CONFIG["indent"]).replace("\\/", "/"),
+                # extra_meta_key 必须排在 optional 第一位：
+                # 隐藏依赖显示后 required 的顺序已固定，optional 的第一顺位留给它。
+                # 注意：不能默认 "workflow" —— ComfyUI 注入的 extra_pnginfo["workflow"]
+                # 是真实 UI 工作流，extra_meta_content 会按 extra_meta_key 合并进去，
+                # 用 "workflow" 会把真实工作流整个覆盖掉（拖拽时无法还原工作流）。
+                "extra_meta_key": ("STRING", {"default": "simple_prompt",
+                                        "tooltip": "extra_meta_content 写入 extra_pnginfo 时使用的键名；"
+                                                   "不要设为 workflow / prompt，以免覆盖真实工作流"}),
+                "extra_meta_content": ("STRING", {
+                    "default": "",
                 }),
             },
             "hidden": {
@@ -187,7 +197,8 @@ class SPImageSaveWithExtraMetadata(SaveImage):
 
     FUNCTION = "execute"
 
-    def execute(self, image=None, filename_prefix="ComfyUI", file_type="png", quality=92, with_workflow=True, meta_key="workflow", metadata_extra=None, prompt=None, extra_pnginfo=None):
+    def execute(self, image=None, filename_prefix="ComfyUI", file_type="png", quality=92, fps=12,
+                with_workflow=True, extra_meta_key="simple_prompt", extra_meta_content=None, prompt=None, extra_pnginfo=None):
         if image is not None:
             if with_workflow is True:
                 # prompt / extra_pnginfo 在外部调用时可能为 None，需先兜底再 copy
@@ -197,22 +208,22 @@ class SPImageSaveWithExtraMetadata(SaveImage):
                 extra_pnginfo_new = None
                 prompt = None
 
-            if metadata_extra is not None and metadata_extra != 'undefined' and str(metadata_extra).strip() != '':
+            if extra_meta_content is not None and extra_meta_content != 'undefined' and str(extra_meta_content).strip() != '':
                 try:
-                    # metadata_extra = json.loads(f"{{{metadata_extra}}}") // a fix?
-                    metadata_extra = {meta_key:json.loads(metadata_extra)}
+                    # extra_meta_content = json.loads(f"{{{extra_meta_content}}}") // a fix?
+                    extra_meta_content = {extra_meta_key:json.loads(extra_meta_content)}
                 except Exception as e:
-                    logger.error(f"Error parsing metadata_extra (it will send as string), error: {e}， metadata_extra: {metadata_extra}")
-                    metadata_extra = {meta_key: str(metadata_extra)}
+                    logger.error(f"Error parsing extra_meta_content (it will send as string), error: {e}， extra_meta_content: {extra_meta_content}")
+                    extra_meta_content = {extra_meta_key: str(extra_meta_content)}
 
-                if isinstance(metadata_extra, dict):
-                    for k, v in metadata_extra.items():
+                if isinstance(extra_meta_content, dict):
+                    for k, v in extra_meta_content.items():
                         if extra_pnginfo_new is None:
                             extra_pnginfo_new = {}
 
                         extra_pnginfo_new[k] = v
 
-            saved = self._save_images(image, filename_prefix, prompt, extra_pnginfo_new, file_type, quality)
+            saved = self._save_images(image, filename_prefix, prompt, extra_pnginfo_new, file_type, quality, fps=fps)
 
             image = saved["ui"]["images"][0]
             image_path = Path(self.output_dir).joinpath(image["subfolder"], image["filename"])
@@ -239,12 +250,13 @@ class SPImageSaveWithExtraMetadata(SaveImage):
         "webp": "webp",
     }
 
-    def _save_images(self, images, filename_prefix, prompt, extra_pnginfo, file_type="png", quality=92):
+    def _save_images(self, images, filename_prefix, prompt, extra_pnginfo, file_type="png", quality=92, fps=12):
         """按指定格式保存图片，并尽可能嵌入元数据。
 
         - png: 通过 PngInfo 写入 prompt / extra_pnginfo（与 ComfyUI 原生 SaveImage 一致）
-        - jpg / webp: 通过 piexif 把 prompt 写入 EXIF 271(Make)，
-          extra_pnginfo 合并 JSON 写入 EXIF 270(ImageDescription)
+        - jpg / webp: 通过 piexif 写入 EXIF，格式对齐官方约定（prompt -> 0x0110，
+          extra_pnginfo 各 key -> 0x010F 起递减，值形如 "key:{json}"）
+        - webp 且输入多张图片: 合并成单个 animated webp，帧率由 fps 决定
         """
         file_type = (file_type or "png").lower()
         ext = self._EXT_MAP.get(file_type, "png")
@@ -253,6 +265,24 @@ class SPImageSaveWithExtraMetadata(SaveImage):
         dir_path, basefilename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
             filename_prefix, self.output_dir, images[0].shape[1], images[0].shape[2]
         )
+
+        # 多图 + webp → animated webp（单文件、可循环播放）
+        if ext == "webp" and len(images) > 1:
+            file = f"{basefilename}_{counter:05}_.{ext}"
+            file_path = os.path.join(dir_path, file)
+            self._save_animated_webp(
+                images, file_path, prompt, extra_pnginfo, quality=quality, fps=fps
+            )
+            # "animated": (True,) 是前端识别动图的关键标志（与官方 Save Animated WEBP 一致），
+            # 缺失时前端会按静态图渲染，只显示第一帧
+            return {"ui": {
+                "images": [{
+                    "filename": file,
+                    "subfolder": subfolder,
+                    "type": "output",
+                }],
+                "animated": (True,),
+            }}
 
         results = []
         for image in images:
@@ -293,6 +323,49 @@ class SPImageSaveWithExtraMetadata(SaveImage):
             counter += 1
 
         return {"ui": {"images": results}}
+
+    @staticmethod
+    def _save_animated_webp(images, file_path, prompt, extra_pnginfo, quality=92, fps=12):
+        """把多张 IMAGE 写成单个 animated webp。
+
+        - 帧间隔 = 1000 / fps 毫秒，loop=0 表示无限循环
+        - 任意一帧带 alpha 时整体统一 RGBA（透明不丢），否则统一 RGB
+          （Pillow 的 webp 动画要求所有帧模式一致）
+        - prompt / extra_pnginfo 仍以 EXIF 写入，只写一次
+        """
+        has_alpha = any(getattr(image, "shape", (0,))[-1] == 4 for image in images)
+
+        frames = []
+        for image in images:
+            i = 255. * image.cpu().numpy()
+            frame = Image.fromarray(np.clip(i, 0, 255).astype(np.uint8))
+            frames.append(frame.convert("RGBA") if has_alpha else frame.convert("RGB"))
+
+        fps = max(1, int(fps))
+        duration = max(1, int(round(1000.0 / fps)))
+
+        save_kwargs = {
+            "format": "WEBP",
+            "save_all": True,
+            "append_images": frames[1:],
+            "duration": duration,
+            "loop": 0,
+            "quality": int(max(1, min(100, int(quality)))),
+        }
+
+        exif_bytes = SPImageSaveWithExtraMetadata._build_exif_bytes(prompt, extra_pnginfo)
+        if exif_bytes:
+            # WebP 的 EXIF chunk 只存 TIFF 数据，去掉 "Exif\0\0" 前缀（与 Pillow 单帧逻辑一致）
+            if exif_bytes.startswith(b"Exif\x00\x00"):
+                exif_bytes = exif_bytes[6:]
+            save_kwargs["exif"] = exif_bytes
+
+        try:
+            frames[0].save(file_path, **save_kwargs)
+            logger.info(f"Animated webp saved: {file_path} ({len(frames)} frames @ {fps}fps)")
+        except Exception as e:
+            logger.error(f"Animated webp save failed ({e}), fallback to first frame as static webp")
+            frames[0].save(file_path, format="WEBP", quality=save_kwargs["quality"])
 
     @staticmethod
     def _build_exif_bytes(prompt, extra_pnginfo):

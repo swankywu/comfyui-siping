@@ -1,7 +1,7 @@
 import { app } from "/scripts/app.js";
 
 // SPPreviewImage / SPImageSaveWithExtraMetadata：
-// 把 metadata_extra 这个 multiline 文本框的高度限制为最多 5 行，
+// 把 extra_meta_content 这个 multiline 文本框的高度限制为最多 5 行，
 // 并让节点整体高度随之收缩，使下方预览图向上贴紧。
 //
 // ComfyUI 1.58 前端里，multiline textarea 是 DOM widget（type="customtext"），
@@ -27,7 +27,7 @@ const TEXTAREA_HEIGHT = `calc(${MAX_ROWS} * ${LINE_HEIGHT}em + 8px)`;
 const MIN_HEIGHT_PX = Math.round(MAX_ROWS * LINE_HEIGHT * 16) + 8;
 
 function clampMetadataExtra(node) {
-    const widget = node.widgets?.find((w) => w.name === "metadata_extra");
+    const widget = node.widgets?.find((w) => w.name === "extra_meta_content");
     if (!widget) return;
 
     // 1) 覆盖 minNodeSize，去掉默认的 200px 最小高度
